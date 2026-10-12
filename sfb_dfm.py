@@ -132,6 +132,10 @@ mdu['geometry','LandBoundaryFile'] = lbfile_name
 
 mdu['geometry','Kmx'] = 10 # 10 layers
 
+# for sediment transport model use a variable vertical layer thickness
+mdu['geometry','StretchType'] = "1           # Type of layer stretching, 0 = uniform, 1 = user defined, 2 = exponential, 3 = twice exponential"
+mdu['geometry','StretchCoef'] = "2, 3, 5, 8, 13, 20, 20, 20, 7, 2"
+
 # update location of the boundary conditions
 # this has the source/sinks which cannot be written in the new style file
 mdu['external forcing','ExtForceFile'] = old_bc_name

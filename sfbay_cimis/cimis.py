@@ -1,193 +1,188 @@
 #!/usr/bin/env python
-from __future__ import print_function
 import time
-
 import datetime
 import requests
+
+# Patch importlib_metadata so older versions accept the `group=` keyword
+# required by this environment's dask/xarray installation when writing NetCDF files.  
+import importlib_metadata
+
+_orig_entry_points = importlib_metadata.entry_points
+
+def _patched_entry_points(**params):
+    eps = _orig_entry_points()
+    if "group" in params:
+        return eps.get(params["group"], [])
+    return eps
+
+importlib_metadata.entry_points = _patched_entry_points
 
 import numpy as np
 import xarray as xr
 
-import os, sys
-stompy_path = os.path.join('..','..','stompy')
-if not stompy_path in sys.path:
-    sys.path.append(stompy_path)
-from stompy import utils
+## Configuration  
 
-## 
+appKey = '98b9b76d-2ce5-4210-b4ae-9274524ad28a'
+url = "https://et.water.ca.gov/StationWeb/GetDataByStationNumber"
 
-appKey='98b9b76d-2ce5-4210-b4ae-9274524ad28a'
-url="http://et.water.ca.gov/api/data"
+# requested hourly CIMIS data items (kebab-case).  
+DEFAULT_FIELDS = [
+    'hly-air-tmp', 'hly-asce-eto', 'hly-net-rad',
+    'hly-precip', 'hly-rel-hum', 'hly-res-wind',
+    'hly-sol-rad', 'hly-wind-dir', 'hly-wind-spd',
+]
 
-def cimis_json_to_xr(data):
-    df=xr.Dataset()
 
-    data2=data['Data']['Providers'][0]
+def to_pascal_case(kebab_name):
+    # Converts API query names (e.g., 'hly-asce-eto') to JSON response keys ('HlyAsceEto'). 
+    return ''.join(word.capitalize() for word in kebab_name.split('-'))
 
-    # Owner, Records, Type, Name
+
+def cimis_json_to_xr(data, fields):
+    # Parses the CIMIS REST API JSON payload into an xarray Dataset indexed by Date. 
+    df = xr.Dataset()
+
+    data2 = data['Data']['Providers'][0]
+
+    # Store provider-level metadata as Dataset attributes.  # ADDED BY GEMINI
     df.attrs['data_owner'] = data2['Owner']
     df.attrs['station_type'] = data2['Type']
     df.attrs['service_name'] = data2['Name']
 
-    records=data2['Records']
-    # 768 records..
+    records = data2['Records']
 
-    if len(records)==0:
+    if len(records) == 0:
         print("No data")
         return None
 
-    df['Date']= ( ('Date',), [ "%s %s"%(rec['Date'],rec['Hour'])
-                               for rec in records] )
+    df['Date'] = (('Date',), ["%s %s" % (rec['Date'], rec['Hour'])
+                              for rec in records])
 
     def cnv(s):
+        # Safely convert numeric strings to floats, falling back to NaN for missing values.  
         try:
             return float(s)
-        except (ValueError,TypeError):
+        except (ValueError, TypeError):
             return np.nan
 
-    for field in ['HlyAirTmp', 'HlyEto','HlyNetRad',
-                  'HlyPrecip','HlyRelHum','HlyResWind',
-                  'HlySolRad','HlyWindDir','HlyWindSpd']:
-        # use zip to transpose the lists
-        qc,value = zip( *[ (rec[field]['Qc'],cnv(rec[field]['Value']))
-                           for rec in records ] )
-        df[field]=( ('Date',), np.array(value) )
-        df[field+'_qc'] = ( ('Date',), np.array(qc) )
+    # Extract each requested field's value, QC flag, and unit string. 
+    for kebab_field in fields:
+        field = to_pascal_case(kebab_field)
+        qc, value = zip(*[(rec[field]['Qc'], cnv(rec[field]['Value']))
+                          for rec in records])
+        df[field] = (('Date',), np.array(value))
+        df[field + '_qc'] = (('Date',), np.array(qc))
+        df[field].attrs['units'] = records[0][field]['Unit']
 
-        df[field].attrs['units']=records[0][field]['Unit']
-
-    df.attrs['station_num']=int(records[0]['Station'])
+    df.attrs['station_num'] = int(records[0]['Station'])
 
     return df
 
-def cimis_fetch_station_metadata(station,df=None):
-    df=df or xr.Dataset()
-    station=171
-    req=requests.get("http://et.water.ca.gov/api/station/%s"%station,
-                     headers=dict(Accept='application/json'))
-    station_meta=req.json()
 
-    # add station metadata to attrs:
-    stn=data['Stations'][0]
+def cimis_fetch_station_metadata(station, df=None):
+    # Fetches station metadata (elevation, coordinates, active status) and attaches it to df.attrs. 
+    df = df if df is not None else xr.Dataset()
+
+    headers = {
+        "Ocp-Apim-Subscription-Key": appKey,
+        "Accept": "application/json",
+    }
+    req = requests.get(
+        "https://et.water.ca.gov/StationWeb/GetStationByStationNumber",
+        headers=headers,
+        params={"stationNbr": station},
+    )
+    req.raise_for_status()
+    station_meta = req.json()
+
+    # Add station metadata to attrs:
+    stn = station_meta['Stations'][0]
 
     df.attrs['elevation'] = float(stn['Elevation'])
     df.attrs['is_active'] = stn['IsActive']
-    df.attrs['station_name']=stn['Name']
-    lat=float(stn['HmsLatitude'].split('/')[1]) #  u"37\xba35'56N / 37.598758"
-    lon=float(stn['HmsLongitude'].split('/')[1])
-
-    df.attrs['latitude']=lat
-    df.attrs['longitude']=lon
+    df.attrs['station_name'] = stn['Name']
+    df.attrs['latitude'] = float(stn['HmsLatitude'].split('/')[1])
+    df.attrs['longitude'] = float(stn['HmsLongitude'].split('/')[1])
     return df
 
 
-def cimis_fetch_to_xr(stations, # Union City
-                      start_date,end_date,
-                      fields=None,
-                      station_meta=True):
+def cimis_fetch_to_xr(stations, start_date, end_date, fields=None, station_meta=True):
+    # Queries the CIMIS REST API for the given station(s) and date range, returning an xarray Dataset. 
     if fields is None:
-        fields=['hly-air-tmp','hly-eto',
-                'hly-net-rad','hly-precip',
-                'hly-rel-hum','hly-res-wind',
-                'hly-sol-rad','hly-wind-dir',
-                'hly-wind-spd']
+        fields = DEFAULT_FIELDS
 
-    if isinstance(stations,int) or isinstance(stations,str):
-        stations=[stations]
+    # Normalize a single station ID into a list of strings. 
+    if isinstance(stations, (int, str)):
+        stations = [stations]
+    stations = [str(s) for s in stations]
 
-    stations=[str(s) for s in stations] 
+    # Subscription key must be passed in the HTTP header for the new REST API. 
+    headers = {
+        "Ocp-Apim-Subscription-Key": appKey,
+        "Accept": "application/json",
+    }
 
-    req=requests.get(url,params=dict(appKey=appKey,
-                                     targets=",".join(stations), 
-                                     startDate=start_date,
-                                     endDate=end_date,
-                                     unitOfMeasure='M', # metric please
-                                     dataItems=",".join( fields ) ))
-    df=cimis_json_to_xr(req.json())
+    params = {
+        "stationNbrs": ",".join(stations),  # e.g., "171" for Union City
+        "startDate": start_date,            # "yyyy-mm-dd"
+        "endDate": end_date,                # "yyyy-mm-dd"
+        "unitOfMeasure": "M",               # 'M' for metric, 'E' for English
+        "isHourly": "true",                 # 'false' for daily, 'true' for hourly
+        "dataItems": ",".join(fields),
+    }
+
+    req = requests.get(url, headers=headers, params=params)
+    req.raise_for_status()  # Fail loudly on HTTP errors 
+
+    df = cimis_json_to_xr(req.json(), fields)
 
     if station_meta:
-        if len(stations)!=1:
+        if len(stations) != 1:
             print("Can only record station metadata for a single station")
         else:
-            cimis_fetch_station_metadata(stations[0],df=df)
+            cimis_fetch_station_metadata(stations[0], df=df)
 
     return df
 
-## 
 
-## 
+## Main execution  
 
-#2/5/2001 is start of record for union city
-start_date = '2022-07-01'
-end_date = '2023-11-01'
+# 2/5/2001 is start of record for Union City (Station 171)
+start_date = '2024-07-01'
+end_date = '2025-11-01'
+span_days = 30
 
-#period=[np.datetime64('2001-02-01'),
-#        np.datetime64('2022-08-19')]
-
-
-#period_dns=[utils.to_dnum(d) for d in period]
-# on richmond, this returns period_dns = [730517.0, 738386.0]
-
-span_days=30
-
-# create lists of start and end dates to break data into chunks
-ts = np.datetime64(start_date,'D')
-te = np.datetime64(end_date,'D')
+# Build non-overlapping date windows of length `span_days` to stay within API limits.  
+ts = np.datetime64(start_date, 'D')
+te = np.datetime64(end_date, 'D')
 t1 = ts
-t2 = t1 + np.timedelta64(span_days,'D')
-time_windows = [(t1,t2)]
-while t2<te:
-    t1 = t2
-    t2 = t1 + np.timedelta64(span_days,'D')
-    if t2>te:
-        t2=te
-    time_windows.append((t1,t2))
+time_windows = []
+while t1 <= te:
+    t2 = min(t1 + np.timedelta64(span_days, 'D'), te)
+    time_windows.append((t1, t2))
+    t1 = t2 + np.timedelta64(1, 'D')  # move past t2 so boundary days aren't duplicated
 
-dfs={}
-
-### note when we run 
-counter = 0
-for time_window in time_windows:
-    
-    counter = counter + 1
-
-    win_start = time_window[0]
-    win_end = time_window[1]
-
-    print("Fetching %s"%win_start)
-    df=cimis_fetch_to_xr(171,win_start,win_end,station_meta=False)
-
-
-    # on richmond fails with ConnectionError: HTTPConnectionPool(host='et.water.ca.gov', port=80): Max retries exceeded with url: /api/data?startDate=2001-02-01&targets=171&dataItems=hly-air-tmp%2Chly-eto%2Chly-net-rad%2Chly-precip%2Chly-rel-hum%2Chly-res-wind%2Chly-sol-rad%2Chly-wind-dir%2Chly-wind-spd&unitOfMeasure=M&appKey=98b9b76d-2ce5-4210-b4ae-9274524ad28a&endDate=2001-03-03 (Caused by NewConnectionError('<requests.packages.urllib3.connection.HTTPConnection object at 0x7f0ec0560eb8>: Failed to establish a new connection: [Errno -3] Temporary failure in name resolution',))
-
-    dfs[counter]=df
+# Fetch each chunk sequentially and collect non-empty Datasets in chronological order. 
+dfs = []
+for win_start, win_end in time_windows:
+    print(f"Fetching {win_start} to {win_end}")
+    df = cimis_fetch_to_xr(171, win_start, win_end, station_meta=False)
+    if df is not None:
+        dfs.append(df)
     print("Delay...")
-    time.sleep(1.5) # be kind to others
+    time.sleep(1.5)  # pause between requests to be polite to the CIMIS server 
     print("Done")
 
-## 
+# Combine all fetched chunks along the Date dimension.  
+df_full = xr.concat(dfs, dim='Date')
 
-dnums=list(dfs.keys())
-dnums.sort()
+# Convert CIMIS timestamps to Python datetimes, handling midnight encoded as '2400'. 
+dates = [
+    datetime.datetime.strptime(s.replace('2400', '0000'), '%Y-%m-%d %H%M')
+    + datetime.timedelta(days=int(s.endswith('2400')))
+    for s in df_full.Date.values
+]
+df_full['time'] = (('Date',), dates)
 
-
-df_seq=[ dfs[dnum] for dnum in dnums ]
-
-df_full = xr.concat( df_seq, dim='Date' )
-
-# annoying convention where midnight is 2400.
-dates=[ (datetime.datetime.strptime(s.replace('2400','0000'),
-                                    '%Y-%m-%d %H%M')
-         + datetime.timedelta(days=int(s.endswith('2400'))))
-       for s in df_full.Date.values]
-
-df_full['time']=( ('Date',), dates )
-
-## 
-
-#sel=utils.select_increasing(df.time.values)
-#df_full=df_full.isel(Date=sel)
-
-## 
-
+# Write the combined dataset to a NetCDF file. 
 df_full.to_netcdf('union_city-hourly.nc')
